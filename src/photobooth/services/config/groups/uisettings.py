@@ -40,6 +40,11 @@ class GroupUiSettings(BaseModel):
         description="If button is shown, it can still be rendered invisible. If enabled, the button is 100% transparent and 5 clicks each within 500ms are required to access the admin login.",
     )
 
+    lkbooth_guest_ui: bool = Field(
+        default=False,
+        description="LK Booth: fullscreen guest flow (touch to start, frame choice with previews) instead of trigger buttons.",
+    )
+
     show_frontpage_timeout: int = Field(
         default=5,
         ge=1,
