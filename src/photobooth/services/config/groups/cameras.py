@@ -164,7 +164,7 @@ class GroupCameraGphoto2(BaseModelCamera):
         default=[
             Gphoto2Parameters(name="capturetarget", value="", enabled=False),
             Gphoto2Parameters(name="shutterspeed", value="1/50", enabled=False),
-            Gphoto2Parameters(name="iso", value="Auto"),
+            Gphoto2Parameters(name="iso", value="400"),
         ],
     )
     parameterset_standby: list[Gphoto2Parameters] = Field(

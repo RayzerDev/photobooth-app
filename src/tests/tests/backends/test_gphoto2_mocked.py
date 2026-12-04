@@ -1,0 +1,130 @@
+import logging
+import sys
+import threading
+from types import ModuleType
+from unittest import mock
+
+import pytest
+
+from photobooth.services.config.groups.cameras import Gphoto2Parameters, GroupCameraGphoto2
+
+
+class FakeGPhoto2Error(Exception):
+    pass
+
+
+def _fake_gp_module() -> ModuleType:
+    gp = ModuleType("gphoto2")
+    for idx, name in enumerate(
+        [
+            "GP_WIDGET_WINDOW",
+            "GP_WIDGET_SECTION",
+            "GP_WIDGET_TEXT",
+            "GP_WIDGET_RANGE",
+            "GP_WIDGET_TOGGLE",
+            "GP_WIDGET_RADIO",
+            "GP_WIDGET_MENU",
+            "GP_WIDGET_BUTTON",
+            "GP_WIDGET_DATE",
+        ]
+    ):
+        setattr(gp, name, idx)
+    for idx, name in enumerate(
+        ["GP_EVENT_UNKNOWN", "GP_EVENT_TIMEOUT", "GP_EVENT_FILE_ADDED", "GP_EVENT_FOLDER_ADDED", "GP_EVENT_CAPTURE_COMPLETE", "GP_EVENT_FILE_CHANGED"]
+    ):
+        setattr(gp, name, idx)
+    gp.GPhoto2Error = FakeGPhoto2Error
+    gp.Camera = mock.MagicMock()
+    gp.Context = mock.MagicMock()
+    gp.__version__ = "mock"
+    gp.GP_VERSION_VERBOSE = 0
+    gp.gp_library_version = mock.MagicMock(return_value="mock")
+    gp.gp_port_library_version = mock.MagicMock(return_value="mock")
+    gp.check_result = mock.MagicMock()
+    gp.use_python_logging = mock.MagicMock()
+    gp.GP_LOG_ERROR, gp.GP_LOG_DEBUG, gp.GP_LOG_VERBOSE, gp.GP_LOG_DATA = 0, 1, 2, 3
+    return gp
+
+
+@pytest.fixture
+def backend_module():
+    fake_gp = _fake_gp_module()
+    with mock.patch.dict(sys.modules, {"gphoto2": fake_gp}):
+        sys.modules.pop("photobooth.services.backends.gphoto2", None)
+        import photobooth.services.backends.gphoto2 as module
+
+        yield module, fake_gp
+    sys.modules.pop("photobooth.services.backends.gphoto2", None)
+
+
+def _make_backend(module, fake_gp, init_side_effect):
+    backend = module.Gphoto2Backend(GroupCameraGphoto2())
+    backend.CAMERA_READY_POLL_INTERVAL = 0
+    camera = mock.MagicMock()
+    camera.init.side_effect = init_side_effect
+    fake_gp.Camera = mock.MagicMock(return_value=camera)
+    return backend, camera
+
+
+def test_default_iso_is_fixed_400():
+    iso = [p for p in GroupCameraGphoto2().parameterset_device_init if p.name == "iso"]
+    assert iso and iso[0].value == "400" and iso[0].enabled
+
+
+def test_setup_waits_until_camera_ready_with_single_log(backend_module, caplog):
+    module, fake_gp = backend_module
+    errors = [FakeGPhoto2Error("[-105] Unknown model")] * 3 + [None]
+    backend, camera = _make_backend(module, fake_gp, errors)
+
+    with caplog.at_level(logging.INFO, logger=module.__name__):
+        backend.setup_resource()
+
+    assert camera.init.call_count == 4
+    waiting = [r for r in caplog.records if "waiting up to" in r.getMessage()]
+    assert len(waiting) == 1
+
+
+def test_setup_raises_connectionerror_after_timeout(backend_module):
+    module, fake_gp = backend_module
+    backend, camera = _make_backend(module, fake_gp, FakeGPhoto2Error("[-110] I/O in progress"))
+    backend.CAMERA_READY_TIMEOUT = 0
+
+    with pytest.raises(ConnectionError):
+        backend.setup_resource()
+    assert camera.init.call_count == 1
+
+
+def test_setup_stops_waiting_when_service_stopped(backend_module):
+    module, fake_gp = backend_module
+    backend, camera = _make_backend(module, fake_gp, FakeGPhoto2Error("[-105] Unknown model"))
+    backend._stop_event = threading.Event()
+    backend._stop_event.set()
+
+    with pytest.raises(ConnectionError):
+        backend.setup_resource()
+    assert camera.init.call_count == 1
+
+
+def test_invalid_choice_keeps_camera_value_and_logs_once(backend_module, caplog):
+    module, fake_gp = backend_module
+    backend, _ = _make_backend(module, fake_gp, None)
+
+    child = mock.MagicMock()
+    child.get_readonly.return_value = False
+    child.get_type.return_value = fake_gp.GP_WIDGET_RADIO
+    child.get_name.return_value = "iso"
+    child.get_value.return_value = "Auto"
+    child.get_choices.return_value = ["100", "200", "800"]
+    camera_config = mock.MagicMock()
+    camera_config.get_child_by_name.return_value = child
+    backend._camera = mock.MagicMock()
+    backend._camera.get_config.return_value = camera_config
+
+    params = [Gphoto2Parameters(name="iso", value="400")]
+    with caplog.at_level(logging.WARNING, logger=module.__name__):
+        backend._handle_switchmode(params)
+        backend._handle_switchmode(params)
+
+    child.set_value.assert_not_called()
+    assert backend._camera.set_config.call_count == 2
+    assert len([r for r in caplog.records if "is not an option for 'iso'" in r.getMessage()]) == 1

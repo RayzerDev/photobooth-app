@@ -43,6 +43,9 @@ assert {e.name: e.value for e in GpEvents} == {name: getattr(gp, name) for name 
 
 
 class Gphoto2Backend(AbstractBackend):
+    CAMERA_READY_TIMEOUT: float = 120.0
+    CAMERA_READY_POLL_INTERVAL: float = 2.0
+
     def __init__(self, config: GroupCameraGphoto2):
         self._config: GroupCameraGphoto2 = config
         super().__init__(
@@ -56,6 +59,8 @@ class Gphoto2Backend(AbstractBackend):
 
         self._camera = gp.Camera()
         self._camera_context = gp.Context()
+        self._camera_wait_logged = False
+        self._warned_settings: set[tuple[str, str]] = set()
 
         logger.info(f"python-gphoto2: {gp.__version__}")
         logger.info(f"libgphoto2: {gp.gp_library_version(gp.GP_VERSION_VERBOSE)}")
@@ -104,7 +109,11 @@ class Gphoto2Backend(AbstractBackend):
                 try:
                     self._update_camera_config(camera_config, cfg.name, cfg.value)
                 except Exception as exc:
-                    logger.warning(f"Error setting config: {exc}. It will be ignored.")
+                    # log once per setting to avoid flooding the log on every mode switch; the camera keeps its current value.
+                    key = (cfg.name, str(cfg.value))
+                    if key not in self._warned_settings:
+                        self._warned_settings.add(key)
+                        logger.warning(f"Error setting config: {exc}. It will be ignored.")
 
         self._camera.set_config(camera_config)  # ... and write all at once to camera
 
@@ -151,15 +160,28 @@ class Gphoto2Backend(AbstractBackend):
     def setup_resource(self):
         assert gp
 
-        # try open cam. if fails it raises an exception and the supvervisor tries to restart.
-        # better use fresh object.
-        self._camera = gp.Camera()
-        try:
-            self._camera.init()  # if init was success, the backend is ready to deliver, no additional later checks needed.
-        except gp.GPhoto2Error as exc:
-            # logger.error(f"could not get camera information, error {exc}")
-            logger.debug("error occured, please check https://photobooth-app.org/help/faq/#gphoto2-camera-found-but-no-access for troubleshooting.")
-            raise ConnectionError(f"Could not connect to camera, error: {exc}") from exc
+        # after boot the USB camera may need some time to be ready (errors like -105 unknown model or -110 I/O in progress).
+        # wait a bounded time with a single log line instead of letting the supervisor log a crash every few seconds.
+        # if it still fails it raises an exception and the supervisor tries to restart.
+        deadline = time.monotonic() + self.CAMERA_READY_TIMEOUT
+        while True:
+            # better use fresh object.
+            self._camera = gp.Camera()
+            try:
+                self._camera.init()  # if init was success, the backend is ready to deliver, no additional later checks needed.
+                return
+            except gp.GPhoto2Error as exc:
+                if time.monotonic() >= deadline or self._stop_event.is_set():
+                    logger.debug(
+                        "error occured, please check https://photobooth-app.org/help/faq/#gphoto2-camera-found-but-no-access for troubleshooting."
+                    )
+                    raise ConnectionError(f"Could not connect to camera, error: {exc}") from exc
+
+                if not self._camera_wait_logged:
+                    logger.info(f"waiting up to {self.CAMERA_READY_TIMEOUT}s for the camera to be ready, last error: {exc}")
+                    self._camera_wait_logged = True
+
+            self._stop_event.wait(self.CAMERA_READY_POLL_INTERVAL)
 
     def display_config(self, camera_config):
         for child in camera_config:
