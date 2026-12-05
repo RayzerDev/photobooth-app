@@ -120,6 +120,12 @@ class GroupShare(BaseModel):
         description="Enable sharing service in general.",
     )
 
+    lkbooth_max_prints_total: int = Field(
+        default=0,
+        ge=0,
+        description="Limit the total number of printed copies across all print actions, copies included (0 = no limit). Reset with the share limit counter '__lkbooth_prints_total__'.",
+    )
+
     check_link_connection: bool = Field(
         default=True,
         description="Before a QR code is shown, check that the server behind the link answers (HEAD request). Links to unreachable servers are not displayed, so guests do not scan a dead link.",

@@ -162,6 +162,7 @@ class SseEventIntervalInformationRecord(SseEventBase):
     backends: dict[str, dict[str, Any]]
     stats_counter: list[UsageStatsPublic]
     limits_counter: list[ShareLimitsPublic]
+    lkbooth_prints_remaining: int | None = None
     battery_percent: int | None
     temperatures: dict[str, Any]
     mediacollection: dict[str, Any]

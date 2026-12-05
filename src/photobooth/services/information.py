@@ -12,6 +12,7 @@ from sqlalchemy import CursorResult, delete, func, select
 from sqlalchemy.orm import Session
 
 from .. import CACHE_PATH, MEDIA_PATH, RECYCLE_PATH, TMP_PATH
+from ..appconfig import appconfig
 from ..database.database import engine
 from ..database.models import Cacheditem, Mediaitem, ShareLimits, UsageStats
 from ..database.schemas import ShareLimitsPublic, UsageStatsPublic
@@ -21,6 +22,7 @@ from ..utils.repeatedtimer import RepeatedTimer
 from ..utils.stoppablethread import StoppableThread
 from .acquisition import AcquisitionService
 from .base import BaseService
+from .share import LKBOOTH_PRINTS_TOTAL_KEY
 from .sse import sse_service
 from .sse.sse_ import SseEventIntervalInformationRecord, SseEventOnetimeInformationRecord
 
@@ -118,13 +120,15 @@ class InformationService(BaseService):
         )
 
     def get_interval_inforecord(self):
+        limits_counter = self._gather_limits_counter()
         return SseEventIntervalInformationRecord(
             cpu_percent=self._gather_cpu_percent(),
             memory=self._gather_memory(),
             cma=self._gather_cma(),
             backends=self._gather_backends_stats(),
             stats_counter=self._gather_stats_counter(),
-            limits_counter=self._gather_limits_counter(),
+            limits_counter=limits_counter,
+            lkbooth_prints_remaining=self._prints_remaining(limits_counter),
             battery_percent=self._gather_battery(),
             temperatures=self._gather_temperatures(),
             mediacollection=self._gather_mediacollection(),
@@ -149,6 +153,24 @@ class InformationService(BaseService):
             results = session.scalars(statement).all()
             # https://stackoverflow.com/questions/77637278/sqlalchemy-model-to-json
             return [ShareLimitsPublic.model_validate(result) for result in results]
+
+    @staticmethod
+    def _prints_remaining(limits_counter: list[ShareLimitsPublic]) -> int | None:
+        """
+        Parameters
+        limits_counter: current ShareLimits rows.
+
+        What it does
+        Derives the prints left under share.lkbooth_max_prints_total from the reserved global counter row.
+
+        Output
+        Remaining copies, or None when the global limit is disabled (0).
+        """
+        limit = appconfig.share.lkbooth_max_prints_total
+        if limit <= 0:
+            return None
+        used = next((entry.count for entry in limits_counter if entry.action == LKBOOTH_PRINTS_TOTAL_KEY), 0)
+        return max(0, limit - used)
 
     def _gather_stats_counter(self) -> list[UsageStatsPublic]:
         with Session(engine) as session:

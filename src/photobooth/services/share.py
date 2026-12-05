@@ -4,6 +4,7 @@ import subprocess
 from datetime import datetime
 from typing import cast
 
+from PIL import Image
 from sqlalchemy import CursorResult, delete, select
 from sqlalchemy.orm import Session
 
@@ -13,12 +14,14 @@ from ..database.models import Mediaitem, ShareLimits
 from ..utils.exceptions import ShareCommandError, ShareParameterError, WrongMediaTypeError
 from ..utils.printer import PrinterStatus, get_printer_status
 from .base import BaseService
+from .config.groups.share import ShareConfigurationSet
 from .sse import sse_service
 from .sse.sse_ import SseEventTranslateableFrontendNotification
 
 logger = logging.getLogger(__name__)
 TIMEOUT_PROCESS_RUN = 6  # command to print needs to complete within 6 seconds.
 MAX_SHARE_INPUT_LENGTH = 4096
+LKBOOTH_PRINTS_TOTAL_KEY = "__lkbooth_prints_total__"  # reserved ShareLimits row holding the global print counter
 
 
 class ShareService(BaseService):
@@ -167,6 +170,9 @@ class ShareService(BaseService):
 
         logger.info("share parameters supplied for keys: %s", sorted(supplied_parameters))
 
+        printed_copies = self.print_copies_requested(action_config, share_parameters) * self.print_sheet_weight(mediaitem)
+        self.check_prints_total_quota(action_config.name, printed_copies)
+
         try:
             command_template = shlex.split(action_config.processing.share_command)
             if not command_template:
@@ -220,6 +226,8 @@ class ShareService(BaseService):
             logger.info(f"command started successfully {mediaitem}")
 
         updated_current_shares = self.limit_counter_increment(action_config.name)
+        if printed_copies > 0:
+            self.limit_counter_increment(LKBOOTH_PRINTS_TOTAL_KEY, printed_copies)
 
         if action_config.processing.max_shares > 0:
             # quota is enabled.
@@ -258,7 +266,129 @@ class ShareService(BaseService):
         except Exception as exc:
             raise RuntimeError(f"failed to reset ShareLimits, error: {exc}") from exc
 
-    def limit_counter_increment(self, field: str) -> int:
+    @staticmethod
+    def is_print_action(action_config: ShareConfigurationSet) -> bool:
+        """
+        Parameters
+        action_config: share action configuration.
+
+        What it does
+        Upstream has no action type, so an action counts as printing when its command uses {printer_name} or {copies},
+        when it checks the printer state, or when it defines a 'copies' parameter.
+
+        Output
+        True if the action prints on paper.
+        """
+        processing = action_config.processing
+        command = processing.share_command
+        return (
+            "{printer_name}" in command
+            or "{copies}" in command
+            or processing.check_if_printer_is_idle
+            or any(parameter.key == "copies" for parameter in processing.parameters)
+        )
+
+    def print_copies_requested(self, action_config: ShareConfigurationSet, share_parameters: dict[str, str]) -> int:
+        """
+        Parameters
+        action_config: share action configuration.
+        share_parameters: resolved and validated parameters (defaults merged with user input).
+
+        What it does
+        Counts the paper copies this request prints: the 'copies' parameter if any, otherwise 1. Non-print actions count 0.
+
+        Output
+        Number of copies to add to the global print counter.
+        """
+        if not self.is_print_action(action_config):
+            return 0
+        try:
+            return max(1, int(share_parameters.get("copies", "1")))
+        except ValueError:
+            return 1
+
+    @staticmethod
+    def print_sheet_weight(mediaitem: Mediaitem) -> int:
+        """
+        Parameters
+        mediaitem: item to print.
+
+        What it does
+        Reads only the image header of the processed file. A strip (one side at least twice the other) is one sheet
+        cut into 2 strips, so it weighs 2 against the global print limit.
+
+        Output
+        2 for a strip, 1 otherwise (also when the file can't be read).
+        """
+        try:
+            with Image.open(mediaitem.processed) as image:
+                width, height = image.size
+        except Exception:
+            return 1
+        return 2 if min(width, height) > 0 and max(width, height) >= 2 * min(width, height) else 1
+
+    def prints_total_used(self) -> int:
+        """
+        Parameters
+        None.
+
+        What it does
+        Reads the global print counter from the ShareLimits table.
+
+        Output
+        Number of copies printed since the last reset.
+        """
+        with Session(engine) as session:
+            entry = session.get(ShareLimits, LKBOOTH_PRINTS_TOTAL_KEY)
+            return entry.count if entry else 0
+
+    def prints_total_remaining(self) -> int | None:
+        """
+        Parameters
+        None.
+
+        What it does
+        Computes the prints left under share.lkbooth_max_prints_total.
+
+        Output
+        Remaining copies, or None when the global limit is disabled (0).
+        """
+        limit = appconfig.share.lkbooth_max_prints_total
+        if limit <= 0:
+            return None
+        return max(0, limit - self.prints_total_used())
+
+    def check_prints_total_quota(self, action_name: str, printed_copies: int):
+        """
+        Parameters
+        action_name: name of the requested action, used in the notification.
+        printed_copies: copies this request would print.
+
+        What it does
+        Refuses the request when it would push the global print counter past share.lkbooth_max_prints_total.
+
+        Output
+        None. Raises BlockingIOError and notifies the UI when the limit would be exceeded.
+        """
+        remaining = self.prints_total_remaining()
+        if printed_copies == 0 or remaining is None or printed_copies <= remaining:
+            return
+
+        sse_service.dispatch_event(
+            SseEventTranslateableFrontendNotification(
+                color="negative",
+                message_key="share.prints_total_exceeded",
+                context_data={
+                    "action_name": action_name,
+                    "quota": str(appconfig.share.lkbooth_max_prints_total),
+                    "remaining": str(remaining),
+                    "requested": str(printed_copies),
+                },
+            )
+        )
+        raise BlockingIOError(f"Maximum number of prints reached! {remaining} print(s) left, {printed_copies} requested.")
+
+    def limit_counter_increment(self, field: str, amount: int = 1) -> int:
         try:
             with Session(engine) as session:
                 db_entry = session.get(ShareLimits, field)
@@ -269,7 +399,7 @@ class ShareService(BaseService):
                 statement = select(ShareLimits).where(ShareLimits.action == field)
                 results = session.scalars(statement)
                 result = results.one()
-                result.count += 1
+                result.count += amount
                 result.last_used_at = datetime.now()
                 session.add(result)
                 session.commit()
