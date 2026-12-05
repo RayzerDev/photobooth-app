@@ -94,3 +94,44 @@ def test_delete_item(cs: MediacollectionService):
     cs.delete_item(dummy_item)
 
     assert count_before - 1 == cs.count()
+
+
+def _job_item(job, media_type: str) -> Mediaitem:
+    item = dummy_mediaitem()
+    item.job_identifier = job
+    item.media_type = media_type
+    return item
+
+
+def test_delete_collage_deletes_its_poses(cs: MediacollectionService):
+    job = uuid4()
+    poses = [_job_item(job, "image") for _ in range(3)]
+    collage = _job_item(job, "collage")
+    for item in [*poses, collage]:
+        cs.add_item(item)
+
+    cs.delete_item(collage)
+
+    assert cs.db.list_job_items(job) == []
+
+
+def test_delete_collage_keeps_poses_while_animation_remains(cs: MediacollectionService):
+    job = uuid4()
+    pose, collage, animation = _job_item(job, "image"), _job_item(job, "collage"), _job_item(job, "animation")
+    for item in (pose, collage, animation):
+        cs.add_item(item)
+
+    cs.delete_item(collage)
+
+    assert {i.id for i in cs.db.list_job_items(job)} == {pose.id, animation.id}
+
+
+def test_delete_pose_keeps_collage(cs: MediacollectionService):
+    job = uuid4()
+    pose, collage = _job_item(job, "image"), _job_item(job, "collage")
+    cs.add_item(pose)
+    cs.add_item(collage)
+
+    cs.delete_item(pose)
+
+    assert [i.id for i in cs.db.list_job_items(job)] == [collage.id]

@@ -23,6 +23,9 @@ from .sse.sse_ import SseEventDbInsert, SseEventDbRemove, SseEventDbUpdate
 
 logger = logging.getLogger(__name__)
 
+# LK: items assembled from a session's poses; once none is left, the poses go too.
+ASSEMBLED_TYPES = ("collage", "animation")
+
 
 class MediacollectionService(BaseService):
     """Handle all image related stuff"""
@@ -83,6 +86,16 @@ class MediacollectionService(BaseService):
         sse_service.dispatch_event(SseEventDbUpdate(mediaitem=MediaitemPublic.model_validate(item)))
 
     def delete_item(self, item: Mediaitem):
+        self._delete_one(item)
+
+        # LK: deleting the last collage/animation of a session also deletes its poses, right away.
+        if item.media_type in ASSEMBLED_TYPES and item.job_identifier:
+            siblings = self.db.list_job_items(item.job_identifier)
+            if not any(s.media_type in ASSEMBLED_TYPES for s in siblings):
+                for pose in siblings:
+                    self._delete_one(pose)
+
+    def _delete_one(self, item: Mediaitem):
         self.db.delete_item(item)
         self.fs.delete_item(item, appconfig.common.users_delete_to_recycle_dir)
 

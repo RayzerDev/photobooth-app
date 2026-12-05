@@ -34,6 +34,10 @@ class Database:
             session.delete(item)
             session.commit()
 
+    def list_job_items(self, job_identifier: UUID) -> list[Mediaitem]:
+        with Session(engine) as session:
+            return list(session.scalars(select(Mediaitem).where(Mediaitem.job_identifier == job_identifier)).all())
+
     def clear_all(self) -> int:
         with Session(engine) as session:
             statement = delete(Mediaitem)
