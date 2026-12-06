@@ -1,0 +1,1 @@
+import{P as e,q as t}from"./runtime-core.esm-bundler-BbilFzLy.js";import{k as n}from"./index-CP82Hhbe.js";var r=0,i=()=>{let i=n();r++,t(()=>document.body.classList.toggle(`lk-ui`,i.configuration.uisettings.lkbooth_guest_ui===!0)),e(()=>{r--,r===0&&document.body.classList.remove(`lk-ui`)})};export{i as t};
