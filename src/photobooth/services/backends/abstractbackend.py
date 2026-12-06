@@ -62,6 +62,8 @@ class Framerate:
 
     _timestamps: deque[int] = field(default_factory=lambda: deque(maxlen=5))
     _lock: threading.Lock = field(default_factory=threading.Lock)
+    # start of the next paced frame (wait_until_fps), counted from the start of the previous one
+    _next_frame_ns: int = 0
 
     def add_frame(self) -> None:
         with self._lock:
@@ -107,10 +109,17 @@ class Framerate:
         return target_delta_ns - elapsed
 
     def wait_until_fps(self, target_fps: int) -> None:
-        """public api, blocking"""
-        remaining = self._remaining_ns(target_fps)
-        if remaining > 0:
-            time.sleep(remaining / 1e9)
+        """public api, blocking. Paces loop starts 1/target_fps apart: the time spent capturing counts in the period.
+        (Counting from the last delivered frame added the capture time on top: 25 fps targeted gave 15 fps on a
+        Canon EOS 2000D whose preview takes 25 ms.)"""
+        if target_fps <= 0:
+            return
+        now = time.monotonic_ns()
+        if self._next_frame_ns > now:
+            time.sleep((self._next_frame_ns - now) / 1e9)
+            now = self._next_frame_ns
+        # after a long pause (standby, still capture), restart from now instead of bursting to catch up
+        self._next_frame_ns = now + int(1e9 / target_fps)
 
     def should_process_frame(self, target_fps: int) -> bool:
         """public api, non-blocking"""
