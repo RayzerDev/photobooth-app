@@ -104,17 +104,17 @@ def _image(tmp_path: Path, size: tuple[int, int]) -> Mediaitem:
 
 @pytest.mark.parametrize(
     ("size", "copies", "expected"),
-    [((100, 300), "1", 2), ((300, 100), "3", 6), ((150, 100), "1", 1)],
+    [((100, 300), "1", 1), ((300, 100), "3", 3), ((150, 100), "1", 1)],
 )
 @patch("subprocess.run")
-def test_strip_counts_double(mock_run, _container: Container, tmp_path: Path, size, copies, expected):
+def test_strip_sheet_counts_one(mock_run, _container: Container, tmp_path: Path, size, copies, expected):
     _container.share_service.share(_image(tmp_path, size), 1, {"copies": copies})
     assert _container.share_service.prints_total_used() == expected
 
 
 @patch("subprocess.run")
-def test_strip_refused_when_one_left(mock_run, _container: Container, tmp_path: Path):
+def test_strip_allowed_when_one_left(mock_run, _container: Container, tmp_path: Path):
     appconfig.share.lkbooth_max_prints_total = 1
-    with pytest.raises(BlockingIOError, match="1 print.s. left, 2 requested"):
-        _container.share_service.share(_image(tmp_path, (100, 200)), 0)
-    mock_run.assert_not_called()
+    _container.share_service.share(_image(tmp_path, (100, 200)), 0)
+    mock_run.assert_called_once()
+    assert _container.share_service.prints_total_remaining() == 0

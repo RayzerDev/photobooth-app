@@ -4,7 +4,6 @@ import subprocess
 from datetime import datetime
 from typing import cast
 
-from PIL import Image
 from sqlalchemy import CursorResult, delete, select
 from sqlalchemy.orm import Session
 
@@ -170,7 +169,7 @@ class ShareService(BaseService):
 
         logger.info("share parameters supplied for keys: %s", sorted(supplied_parameters))
 
-        printed_copies = self.print_copies_requested(action_config, share_parameters) * self.print_sheet_weight(mediaitem)
+        printed_copies = self.print_copies_requested(action_config, share_parameters)
         self.check_prints_total_quota(action_config.name, printed_copies)
 
         try:
@@ -295,7 +294,8 @@ class ShareService(BaseService):
         share_parameters: resolved and validated parameters (defaults merged with user input).
 
         What it does
-        Counts the paper copies this request prints: the 'copies' parameter if any, otherwise 1. Non-print actions count 0.
+        Counts the paper sheets this request prints: the 'copies' parameter if any, otherwise 1. Non-print actions count 0.
+        A strip sheet (2 strips once cut) is one 10x15 sheet, so it counts 1 like any print.
 
         Output
         Number of copies to add to the global print counter.
@@ -306,26 +306,6 @@ class ShareService(BaseService):
             return max(1, int(share_parameters.get("copies", "1")))
         except ValueError:
             return 1
-
-    @staticmethod
-    def print_sheet_weight(mediaitem: Mediaitem) -> int:
-        """
-        Parameters
-        mediaitem: item to print.
-
-        What it does
-        Reads only the image header of the processed file. A strip (one side at least twice the other) is one sheet
-        cut into 2 strips, so it weighs 2 against the global print limit.
-
-        Output
-        2 for a strip, 1 otherwise (also when the file can't be read).
-        """
-        try:
-            with Image.open(mediaitem.processed) as image:
-                width, height = image.size
-        except Exception:
-            return 1
-        return 2 if min(width, height) > 0 and max(width, height) >= 2 * min(width, height) else 1
 
     def prints_total_used(self) -> int:
         """
