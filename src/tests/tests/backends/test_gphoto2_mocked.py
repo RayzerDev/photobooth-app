@@ -148,3 +148,73 @@ def test_still_wait_covers_a_refused_trigger_and_its_retry(backend_module):
     module, fake_gp = backend_module
     backend, _ = _make_backend(module, fake_gp, [None])
     assert backend._still_wait_timeout() > 2 * 10
+
+
+class _Event:
+    def __init__(self, folder, name):
+        self.folder, self.name = folder, name
+
+
+def _eos_backend(module, fake_gp, files_on):
+    """Backend whose camera adds a file only after the release values listed in files_on."""
+    backend, camera = _make_backend(module, fake_gp, [None])
+    backend._eos_supported = True
+    backend.AF_TIMEOUT_S = backend.MF_TIMEOUT_S = 0.05
+    presses = []
+    backend._eos_release = presses.append
+    fake_gp.GP_EVENT_FILE_ADDED = module.gp.GP_EVENT_FILE_ADDED
+
+    def wait_for_event(_timeout):
+        if presses and presses[-1] in files_on:
+            files_on.remove(presses[-1])
+            return module.gp.GP_EVENT_FILE_ADDED, _Event("/", "capt0000.jpg")
+        return module.gp.GP_EVENT_TIMEOUT, None
+
+    camera.wait_for_event.side_effect = wait_for_event
+    backend._camera = camera
+    return backend, presses
+
+
+def test_eos_focus_found_shoots_with_autofocus(backend_module):
+    module, fake_gp = backend_module
+    backend, presses = _eos_backend(module, fake_gp, ["Press Full AF"])
+    assert backend._trigger_capture() == [("/", "capt0000.jpg")]
+    assert presses == ["Release Full", "Release Half", "Press Full AF", "Release Full", "Release Half"]
+
+
+def test_eos_focus_not_found_shoots_without_focus(backend_module):
+    module, fake_gp = backend_module
+    backend, presses = _eos_backend(module, fake_gp, ["Press Full MF"])
+    assert backend._trigger_capture() == [("/", "capt0000.jpg")]
+    assert presses[2:] == ["Press Full AF", "Release Full", "Release Half", "Press Full MF", "Release Full", "Release Half"]
+
+
+def test_eos_no_picture_at_all_is_a_refused_trigger(backend_module):
+    module, fake_gp = backend_module
+    backend, _ = _eos_backend(module, fake_gp, [])
+    with pytest.raises(FakeGPhoto2Error):
+        backend._trigger_capture()
+
+
+def test_other_cameras_keep_trigger_capture(backend_module):
+    module, fake_gp = backend_module
+    backend, camera = _make_backend(module, fake_gp, [None])
+    backend._camera = camera
+    backend._eos_supported = False
+    assert backend._trigger_capture() == []
+    camera.trigger_capture.assert_called_once()
+
+
+def test_eos_release_picks_choices_by_position_whatever_the_locale(backend_module):
+    module, fake_gp = backend_module
+    backend, camera = _make_backend(module, fake_gp, [None])
+    labels = ["Aucune", "Press Half AF", "Press Full AF", "Press Half MF", "Press Full MF", "Relâchez à moitié", "Relâchez complètement"]
+    widget = camera.get_config.return_value.get_child_by_name.return_value
+    widget.count_choices.return_value = len(labels)
+    widget.get_choice.side_effect = labels.__getitem__
+    backend._camera = camera
+
+    assert backend._eos_release_supported() is True
+    backend._eos_release("Release Full")
+    widget.set_value.assert_called_with("Relâchez complètement")
+    camera.set_config.assert_called_once()

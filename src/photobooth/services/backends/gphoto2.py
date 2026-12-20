@@ -48,6 +48,13 @@ class Gphoto2Backend(AbstractBackend):
     # LK: a trigger refused by the camera (-110 after ~10 s, autofocus not found) is tried once more
     CAPTURE_RETRIES: int = 1
     STILL_WAIT_TIMEOUT_S: float = 25.0
+    # LK: Canon EOS: autofocus gets AF_TIMEOUT_S to fire; past that the shot is taken without focus (MF release)
+    AF_TIMEOUT_S: float = 2.5  # after the press returns (it blocks while focusing)
+    MF_TIMEOUT_S: float = 6.0
+    EOS_RELEASE = "eosremoterelease"
+    # positions in libgphoto2's choice list: its labels are translated with the app locale ("Release Full" is
+    # "Relâchez complètement" in fr_FR), and an English label then is refused (-6), leaving the shutter pressed
+    EOS_RELEASE_CHOICES = {"Press Full AF": 2, "Press Full MF": 4, "Release Half": 5, "Release Full": 6}
 
     def __init__(self, config: GroupCameraGphoto2):
         self._config: GroupCameraGphoto2 = config
@@ -65,6 +72,7 @@ class Gphoto2Backend(AbstractBackend):
         self._camera_wait_logged = False
         self._warned_settings: set[tuple[str, str]] = set()
         self._capture_attempts: dict = {}
+        self._eos_supported: bool | None = None  # LK: probed at the first capture after each camera setup
 
         logger.info(f"python-gphoto2: {gp.__version__}")
         logger.info(f"libgphoto2: {gp.gp_library_version(gp.GP_VERSION_VERBOSE)}")
@@ -163,6 +171,7 @@ class Gphoto2Backend(AbstractBackend):
 
     def setup_resource(self):
         assert gp
+        self._eos_supported = None
 
         # after boot the USB camera may need some time to be ready (errors like -105 unknown model or -110 I/O in progress).
         # wait a bounded time with a single log line instead of letting the supervisor log a crash every few seconds.
@@ -218,6 +227,67 @@ class Gphoto2Backend(AbstractBackend):
                 self._hires_queue.append(req)
         return True
 
+    def _eos_release_supported(self) -> bool:
+        """LK: True when the camera offers the Canon EOS remote release with a manual-focus full press."""
+        try:
+            widget = self._camera.get_config().get_child_by_name(self.EOS_RELEASE)
+            # layout check on an untranslated label
+            return widget.count_choices() > self.EOS_RELEASE_CHOICES["Release Full"] and widget.get_choice(4) == "Press Full MF"
+        except gp.GPhoto2Error:
+            return False
+
+    def _eos_release(self, value: str):
+        # whole config, as set by the rest of this backend
+        config = self._camera.get_config()
+        widget = config.get_child_by_name(self.EOS_RELEASE)
+        widget.set_value(widget.get_choice(self.EOS_RELEASE_CHOICES[value]))
+        self._camera.set_config(config)
+
+    def _wait_files(self, timeout_s: float) -> list[tuple[str, str]]:
+        """LK: camera events until a file is added or timeout_s passes; the files added."""
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            evt_typ, evt_data = self._camera.wait_for_event(200)
+            if evt_typ == gp.GP_EVENT_FILE_ADDED:
+                return [(evt_data.folder, evt_data.name)]
+        return []
+
+    def _release_buttons(self):
+        """LK: lets go of the full and half press; a refusal is logged and does not stop the capture."""
+        for value in ("Release Full", "Release Half"):
+            try:
+                self._eos_release(value)
+            except gp.GPhoto2Error as exc:
+                logger.debug(f"{value} refused ({exc})")
+
+    def _trigger_capture(self) -> list[tuple[str, str]]:
+        """
+        LK: fires the camera and returns the files already added. Canon EOS: full press with autofocus; if no picture
+        within AF_TIMEOUT_S after the press (focus not found: dark room, lens cap), release and full press without
+        autofocus: a blurry photo rather than a booth stuck on a refused trigger (-110 after ~10 s). Releasing only the
+        full press left the half press held and the camera ignored the next shots: both are released, before and after.
+        Other cameras: gphoto2 trigger_capture.
+        """
+        if self._eos_supported is None:
+            self._eos_supported = self._eos_release_supported()
+        if not self._eos_supported:
+            self._camera.trigger_capture()
+            return []
+
+        self._release_buttons()
+        self._eos_release("Press Full AF")  # blocks while the camera focuses (up to ~5.5 s when it fails)
+        files = self._wait_files(self.AF_TIMEOUT_S)
+        self._release_buttons()
+        if files:
+            return files
+        logger.warning("autofocus not found, taking the picture without focus")
+        self._eos_release("Press Full MF")
+        files = self._wait_files(self.MF_TIMEOUT_S)
+        self._release_buttons()
+        if not files:
+            raise gp.GPhoto2Error(-110)  # counted as a refused trigger, not a USB failure (lkbooth camera recovery)
+        return files
+
     def teardown_resource(self):
         if self._camera:
             self._camera.exit()
@@ -247,7 +317,7 @@ class Gphoto2Backend(AbstractBackend):
                         self._mode_machine.process_switchmode("still")
 
                         try:
-                            self._camera.trigger_capture()
+                            captured_files.extend(self._trigger_capture())
                         except gp.GPhoto2Error as exc:
                             if self._retry_still_request(req, exc):
                                 logger.warning(f"capture refused by the camera ({exc}), trying once more")
