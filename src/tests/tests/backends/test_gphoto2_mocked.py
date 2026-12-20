@@ -1,6 +1,7 @@
 import logging
 import sys
 import threading
+import uuid
 from types import ModuleType
 from unittest import mock
 
@@ -128,3 +129,22 @@ def test_invalid_choice_keeps_camera_value_and_logs_once(backend_module, caplog)
     child.set_value.assert_not_called()
     assert backend._camera.set_config.call_count == 2
     assert len([r for r in caplog.records if "is not an option for 'iso'" in r.getMessage()]) == 1
+
+
+def test_refused_trigger_is_retried_once_then_dropped(backend_module):
+    module, fake_gp = backend_module
+    backend, _ = _make_backend(module, fake_gp, [None])
+    req = module.StillRequest(uuid.uuid4(), subdevice_index=0)
+    exc = FakeGPhoto2Error("[-110] I/O in progress")
+
+    assert backend._retry_still_request(req, exc) is True
+    assert list(backend._hires_queue) == [req]
+    backend._hires_queue.clear()
+    assert backend._retry_still_request(req, exc) is False
+    assert not backend._hires_queue
+
+
+def test_still_wait_covers_a_refused_trigger_and_its_retry(backend_module):
+    module, fake_gp = backend_module
+    backend, _ = _make_backend(module, fake_gp, [None])
+    assert backend._still_wait_timeout() > 2 * 10

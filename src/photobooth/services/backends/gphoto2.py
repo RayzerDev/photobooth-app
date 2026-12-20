@@ -45,6 +45,9 @@ assert {e.name: e.value for e in GpEvents} == {name: getattr(gp, name) for name 
 class Gphoto2Backend(AbstractBackend):
     CAMERA_READY_TIMEOUT: float = 120.0
     CAMERA_READY_POLL_INTERVAL: float = 2.0
+    # LK: a trigger refused by the camera (-110 after ~10 s, autofocus not found) is tried once more
+    CAPTURE_RETRIES: int = 1
+    STILL_WAIT_TIMEOUT_S: float = 25.0
 
     def __init__(self, config: GroupCameraGphoto2):
         self._config: GroupCameraGphoto2 = config
@@ -61,6 +64,7 @@ class Gphoto2Backend(AbstractBackend):
         self._camera_context = gp.Context()
         self._camera_wait_logged = False
         self._warned_settings: set[tuple[str, str]] = set()
+        self._capture_attempts: dict = {}
 
         logger.info(f"python-gphoto2: {gp.__version__}")
         logger.info(f"libgphoto2: {gp.gp_library_version(gp.GP_VERSION_VERBOSE)}")
@@ -198,6 +202,22 @@ class Gphoto2Backend(AbstractBackend):
                     print(f"available options {{index, value}} are {[{idx: choice} for idx, choice in enumerate(child.get_choices())]}")
                 print()
 
+    def _still_wait_timeout(self) -> float:
+        # LK: a refused trigger (-110, usually autofocus not found) answers after ~10 s; the job waits for one retry.
+        return self.STILL_WAIT_TIMEOUT_S
+
+    def _retry_still_request(self, req: StillRequest, exc: Exception) -> bool:
+        """LK: puts a still request back once after a refused trigger; False when it was already retried (request dropped)."""
+        attempts = self._capture_attempts.get(req.id, 0) + 1
+        if attempts > self.CAPTURE_RETRIES:
+            self._capture_attempts.pop(req.id, None)
+            return False
+        self._capture_attempts[req.id] = attempts
+        with self._hires_lock:
+            if not self._hires_queue:
+                self._hires_queue.append(req)
+        return True
+
     def teardown_resource(self):
         if self._camera:
             self._camera.exit()
@@ -229,7 +249,10 @@ class Gphoto2Backend(AbstractBackend):
                         try:
                             self._camera.trigger_capture()
                         except gp.GPhoto2Error as exc:
-                            logger.critical(f"error capture! check logs for errors. {exc}")
+                            if self._retry_still_request(req, exc):
+                                logger.warning(f"capture refused by the camera ({exc}), trying once more")
+                            else:
+                                logger.critical(f"error capture! check logs for errors. {exc}")
 
                             # try again in next loop
                             time.sleep(0.6)  # if it fails before next round, wait little because it might fail fast again
