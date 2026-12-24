@@ -1,6 +1,7 @@
 import logging
 import sys
 import threading
+import time
 import uuid
 from types import ModuleType
 from unittest import mock
@@ -43,6 +44,7 @@ def _fake_gp_module() -> ModuleType:
     gp.gp_port_library_version = mock.MagicMock(return_value="mock")
     gp.check_result = mock.MagicMock()
     gp.use_python_logging = mock.MagicMock()
+    gp.GP_FILE_TYPE_NORMAL = 1
     gp.GP_LOG_ERROR, gp.GP_LOG_DEBUG, gp.GP_LOG_VERBOSE, gp.GP_LOG_DATA = 0, 1, 2, 3
     return gp
 
@@ -218,3 +220,75 @@ def test_eos_release_picks_choices_by_position_whatever_the_locale(backend_modul
     backend._eos_release("Release Full")
     widget.set_value.assert_called_with("Relâchez complètement")
     camera.set_config.assert_called_once()
+
+
+def _capture(backend, camera, monkeypatch, tmp_path):
+    """Runs the service in a thread, requests one still and returns (error, seconds waited)."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "tmp").mkdir()
+    backend._camera = camera
+    backend._eos_supported = False
+    backend.STILL_WAIT_TIMEOUT_S = 10
+    thread = threading.Thread(target=backend.run_service, daemon=True)
+    thread.start()
+    started = time.monotonic()
+    try:
+        with pytest.raises(Exception) as error:
+            backend.wait_for_still_file()
+        return error.value, time.monotonic() - started
+    finally:
+        backend._stop_event.set()
+        thread.join(5)
+
+
+def test_missing_jpeg_is_reported_at_once(backend_module, monkeypatch, tmp_path):
+    module, fake_gp = backend_module
+    backend, camera = _make_backend(module, fake_gp, [None])
+    camera.wait_for_event.return_value = (fake_gp.GP_EVENT_TIMEOUT, None)
+    error, waited = _capture(backend, camera, monkeypatch, tmp_path)
+    assert "no jpeg" in str(error) and waited < 5
+
+
+def test_failed_download_is_reported_at_once_without_leftover(backend_module, monkeypatch, tmp_path):
+    module, fake_gp = backend_module
+    backend, camera = _make_backend(module, fake_gp, [None])
+    camera.wait_for_event.side_effect = [(fake_gp.GP_EVENT_FILE_ADDED, _Event("/", "a.jpg")), (fake_gp.GP_EVENT_CAPTURE_COMPLETE, None)]
+    camera.file_get.side_effect = FakeGPhoto2Error("[-7] I/O problem")
+    error, waited = _capture(backend, camera, monkeypatch, tmp_path)
+    assert "I/O problem" in str(error) and waited < 5
+    assert not list((tmp_path / "tmp").iterdir())
+
+
+def test_abandoned_request_is_neither_retried_nor_delivered(backend_module, tmp_path):
+    module, fake_gp = backend_module
+    backend, _ = _make_backend(module, fake_gp, [None])
+    backend.STILL_WAIT_TIMEOUT_S = 0.05
+    with pytest.raises(TimeoutError):
+        backend.wait_for_still_file()
+    req = backend._hires_queue.popleft()
+    assert backend._retry_still_request(req, FakeGPhoto2Error()) is False
+    assert req.complete(tmp_path / "late.jpg") is False
+
+
+def test_service_crash_fails_the_capture_in_progress(backend_module):
+    module, fake_gp = backend_module
+    backend, _ = _make_backend(module, fake_gp, [None])
+    backend._active_request = req = module.StillRequest(uuid.uuid4(), subdevice_index=0)
+    crash = FakeGPhoto2Error("[-52] no usb device")
+    try:
+        raise crash
+    except FakeGPhoto2Error as exc:
+        backend._report_crash(exc)
+    assert req.error is crash
+
+
+def test_reopened_camera_gets_its_settings_again(backend_module):
+    module, fake_gp = backend_module
+    backend, _ = _make_backend(module, fake_gp, [None, None])
+    backend._handle_switchmode_init = mock.MagicMock()
+
+    for _ in range(2):  # start, then recovery after a USB cut
+        backend.setup_resource()
+        backend._mode_machine.process_switchmode("video")
+        backend._mode_machine.process_switchmode("video")
+    assert backend._handle_switchmode_init.call_count == 2

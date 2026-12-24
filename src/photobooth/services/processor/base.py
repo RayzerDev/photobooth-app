@@ -24,6 +24,8 @@ from ..config.groups.actions import (
 )
 from ..config.models.models import AnimationMergeDefinition, CollageMergeDefinition
 from ..mediaprocessing.processes import process_phase1images
+from ..sse import sse_service
+from ..sse.sse_ import SseEventTranslateableFrontendNotification
 from .machine.processingmachine import ProcessingMachine
 from .models import CaptureSet, UiCaptureDefinition, UiFrameOverlay, UiJobModel
 
@@ -33,6 +35,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseConfigurationSet)
+
+CAPTURE_RETRIES = 1  # LK: times a pose is taken again after a failed capture
 
 
 class JobModelBase(ABC, Generic[T]):
@@ -55,6 +59,7 @@ class JobModelBase(ABC, Generic[T]):
         self._result_mediaitems: list[Mediaitem] | None = None
         self._present_mediaitem_id: UUID | None = None
         self._approval_id: UUID | None = None
+        self._failed_attempts: int = 0  # LK: failures in a row on the current pose
 
         # job model timer
         self._countdown_timer: CountdownTimer = CountdownTimer()
@@ -180,7 +185,45 @@ class JobModelBase(ABC, Generic[T]):
     def sm_cond_all_captures_done(self) -> bool:
         return self.captures_taken >= self.total_captures_to_take
 
+    def wait_for_still_file_or_retry(self) -> Path | None:
+        """
+        Parameters
+        None.
+
+        What it does
+        LK: takes the still of the current pose. After a failure the pose is counted down again instead of losing the
+        poses already taken: without a new captureset the state machine returns to counting.
+
+        Output
+        The captured file, or None when the pose has to be taken again. Raises once CAPTURE_RETRIES is used up, and on a
+        timeout: a camera that does not answer at all would only keep the guest waiting longer.
+        """
+        try:
+            filepath = self._acquisition_service.wait_for_still_file()
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            self._failed_attempts += 1
+            if self._failed_attempts > CAPTURE_RETRIES:
+                raise
+            logger.warning(f"capture failed ({exc!r}), taking the pose again (retry {self._failed_attempts}/{CAPTURE_RETRIES})")
+            sse_service.dispatch_event(SseEventTranslateableFrontendNotification(color="info", message_key="processing.capture_retry"))
+            return None
+
+        self._failed_attempts = 0
+        return filepath
+
+    def discard_unprocessed_captures(self):
+        """LK: removes the poses of a job that failed before its last capture; once all are taken the files are kept."""
+        if self.sm_cond_all_captures_done():
+            return
+        for captureset in self._capture_sets:
+            for capture in captureset.captures:
+                capture.filepath.unlink(missing_ok=True)
+
     def sm_cond_ask_user_for_approval(self) -> bool:
+        if self._failed_attempts:
+            return False  # nothing to approve, the pose is taken again
         # display only for collage (multistep process if configured, otherwise always false)
         if isinstance(self._configuration_set.jobcontrol, MultiImageJobControl):
             return self._configuration_set.jobcontrol.ask_approval_each_capture

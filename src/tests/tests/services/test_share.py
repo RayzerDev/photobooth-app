@@ -64,7 +64,7 @@ def _container() -> Generator[Container, None, None]:
     container.stop()
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_service_disabled(mock_run, _container: Container):
     """test answer when disabled globally"""
 
@@ -76,7 +76,7 @@ def test_print_service_disabled(mock_run, _container: Container):
     assert mock_run.assert_not_called
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_image(mock_run, _container: Container):
     """enable service and try to print"""
 
@@ -86,7 +86,7 @@ def test_print_image(mock_run, _container: Container):
     mock_run.assert_called_once()
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_image_blocked(mock_run, _container: Container):
     """enable service and try to print, check that it repsonds blocking correctly"""
 
@@ -104,7 +104,7 @@ def test_print_image_blocked(mock_run, _container: Container):
     assert len(share_command_calls) == 2
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_is_limited_exceeded(mock_run, _container: Container):
     """Test is_limited when max_shares is 0, meaning no limit."""
     test_action_index = 2
@@ -119,7 +119,7 @@ def test_is_limited_exceeded(mock_run, _container: Container):
     assert mock_run.assert_not_called
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_wrong_mediatype_raises(mock_run, _container: Container):
     """enable service and try to print, check that it repsonds blocking correctly"""
 
@@ -146,7 +146,7 @@ def test_print_wrong_mediatype_raises(mock_run, _container: Container):
     assert mock_run.call_count == 2
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_share_parameters_are_literal_arguments_and_keep_defaults(mock_run, _container: Container, tmp_path: Path):
     action = appconfig.share.actions[0]
     action.processing.share_command = 'send-mail "{filename}" "{mail}" {copies}'
@@ -170,7 +170,7 @@ def test_share_parameters_are_literal_arguments_and_keep_defaults(mock_run, _con
     assert parameters == {"mail": 'guest@example.org"; touch /tmp/not-created; #'}
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_share_rejects_unconfigured_reserved_and_out_of_range_parameters(mock_run, _container: Container):
     action = appconfig.share.actions[0]
     action.processing.parameters = [
@@ -192,7 +192,7 @@ def test_share_rejects_unconfigured_reserved_and_out_of_range_parameters(mock_ru
     mock_run.assert_not_called()
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_share_command_failure_does_not_increment_quota(mock_run, _container: Container):
     action = appconfig.share.actions[0]
     mock_run.side_effect = subprocess.CalledProcessError(1, ["echo"], stderr=b"private command output")

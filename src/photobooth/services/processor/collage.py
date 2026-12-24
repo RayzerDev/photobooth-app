@@ -56,10 +56,14 @@ class JobModelCollage(JobModelBase[CollageConfigurationSet]):
         logger.info(f"current capture ({self.captures_taken + 1}/{self.total_captures_to_take}, remaining {self.remaining_captures_to_take - 1})")
         assert self.captures_definition
 
+        filepath = self.wait_for_still_file_or_retry()
+        if filepath is None:
+            return
+
         captureset = CaptureSet(
             [
                 Capture(
-                    self._acquisition_service.wait_for_still_file(),
+                    filepath,
                     target_width=self.captures_definition.width,
                     target_height=self.captures_definition.height,
                 ),

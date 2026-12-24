@@ -8,6 +8,10 @@ Fork of photobooth-app installed on LK Booth booths (pinned by commit in lk_boot
 - `src/web/frontend/`: bundle built from RayzerDev/photobooth-frontend (see its `LKBOOTH.md`).
 - `pyproject.toml`: `opentelemetry-api<1.46` (1.46 breaks fastapi telemetry: HTTP 500 everywhere).
 - gphoto2 backend: waits up to 120 s for the USB camera at startup; default `iso` 400 instead of Auto.
+- Failed captures: reported to the job at once (`StillRequest.fail`), and the pose is counted down again once instead of
+  losing the session (`wait_for_still_file_or_retry`). A reopened gphoto2 camera gets its settings again (`reinitialize`).
+- Share: one request at a time, 20 s limit, and a timeout stops the whole print process group (`utils/run_command.py`).
+- A connecting SSE client is told when the booth is idle (backport of upstream 287c8c68).
 
 ## Before pinning a new commit
 Install it fresh with pip (no uv.lock, like pipx on the booths), check `/api/config` returns 200, and

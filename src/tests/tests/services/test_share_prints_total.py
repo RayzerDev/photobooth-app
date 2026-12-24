@@ -1,3 +1,6 @@
+import subprocess
+import threading
+import time
 from collections.abc import Generator
 from pathlib import Path
 from unittest.mock import patch
@@ -43,7 +46,7 @@ def _share(c: Container, index: int, params: dict[str, str] | None = None):
     c.share_service.share(Mediaitem(media_type="image", processed=Path("1.jpg")), index, params)
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_limit_counts_copies_across_print_actions(mock_run, _container: Container):
     appconfig.share.lkbooth_max_prints_total = 5
     _share(_container, 0)
@@ -60,7 +63,7 @@ def test_limit_counts_copies_across_print_actions(mock_run, _container: Containe
     assert _container.share_service.prints_total_remaining() == 0
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_non_print_action_not_counted_nor_blocked(mock_run, _container: Container):
     appconfig.share.lkbooth_max_prints_total = 1
     _share(_container, 0)
@@ -69,7 +72,7 @@ def test_non_print_action_not_counted_nor_blocked(mock_run, _container: Containe
     assert _container.share_service.prints_total_used() == 1
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_zero_means_unlimited_but_still_counts(mock_run, _container: Container):
     for _ in range(4):
         _share(_container, 1, {"copies": "5"})
@@ -77,7 +80,7 @@ def test_zero_means_unlimited_but_still_counts(mock_run, _container: Container):
     assert _container.share_service.prints_total_used() == 20
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_reset_field_restores_quota(mock_run, _container: Container):
     appconfig.share.lkbooth_max_prints_total = 1
     _share(_container, 0)
@@ -88,7 +91,7 @@ def test_reset_field_restores_quota(mock_run, _container: Container):
     _share(_container, 0)
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_interval_record_exposes_remaining(mock_run, _container: Container):
     assert _container.information_service.get_interval_inforecord().lkbooth_prints_remaining is None
     appconfig.share.lkbooth_max_prints_total = 4
@@ -106,15 +109,38 @@ def _image(tmp_path: Path, size: tuple[int, int]) -> Mediaitem:
     ("size", "copies", "expected"),
     [((100, 300), "1", 1), ((300, 100), "3", 3), ((150, 100), "1", 1)],
 )
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_strip_sheet_counts_one(mock_run, _container: Container, tmp_path: Path, size, copies, expected):
     _container.share_service.share(_image(tmp_path, size), 1, {"copies": copies})
     assert _container.share_service.prints_total_used() == expected
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_strip_allowed_when_one_left(mock_run, _container: Container, tmp_path: Path):
     appconfig.share.lkbooth_max_prints_total = 1
     _container.share_service.share(_image(tmp_path, (100, 200)), 0)
     mock_run.assert_called_once()
     assert _container.share_service.prints_total_remaining() == 0
+
+
+@patch("photobooth.services.share.run_command")
+def test_two_requests_at_once_cannot_both_take_the_last_print(mock_run, _container: Container):
+    appconfig.share.lkbooth_max_prints_total = 1
+    mock_run.side_effect = lambda command, timeout: time.sleep(0.3) or subprocess.CompletedProcess(command, 0, b"", b"")
+    refused = []
+
+    def request():
+        try:
+            _share(_container, 0)
+        except BlockingIOError as exc:
+            refused.append(exc)
+
+    threads = [threading.Thread(target=request) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert mock_run.call_count == 1
+    assert len(refused) == 1
+    assert _container.share_service.prints_total_used() == 1

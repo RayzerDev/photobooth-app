@@ -47,7 +47,8 @@ class Gphoto2Backend(AbstractBackend):
     CAMERA_READY_POLL_INTERVAL: float = 2.0
     # LK: a trigger refused by the camera (-110 after ~10 s, autofocus not found) is tried once more
     CAPTURE_RETRIES: int = 1
-    STILL_WAIT_TIMEOUT_S: float = 25.0
+    # last resort: failures are reported at once. Covers two full attempts (AF press, MF press, ~15 s each).
+    STILL_WAIT_TIMEOUT_S: float = 35.0
     # LK: Canon EOS: autofocus gets AF_TIMEOUT_S to fire; past that the shot is taken without focus (MF release)
     AF_TIMEOUT_S: float = 2.5  # after the press returns (it blocks while focusing)
     MF_TIMEOUT_S: float = 6.0
@@ -72,6 +73,7 @@ class Gphoto2Backend(AbstractBackend):
         self._camera_wait_logged = False
         self._warned_settings: set[tuple[str, str]] = set()
         self._capture_attempts: dict = {}
+        self._active_request: StillRequest | None = None  # LK: capture in progress, failed at once if the service crashes
         self._eos_supported: bool | None = None  # LK: probed at the first capture after each camera setup
 
         logger.info(f"python-gphoto2: {gp.__version__}")
@@ -172,6 +174,7 @@ class Gphoto2Backend(AbstractBackend):
     def setup_resource(self):
         assert gp
         self._eos_supported = None
+        self._mode_machine.reinitialize()
 
         # after boot the USB camera may need some time to be ready (errors like -105 unknown model or -110 I/O in progress).
         # wait a bounded time with a single log line instead of letting the supervisor log a crash every few seconds.
@@ -218,7 +221,7 @@ class Gphoto2Backend(AbstractBackend):
     def _retry_still_request(self, req: StillRequest, exc: Exception) -> bool:
         """LK: puts a still request back once after a refused trigger; False when it was already retried (request dropped)."""
         attempts = self._capture_attempts.get(req.id, 0) + 1
-        if attempts > self.CAPTURE_RETRIES:
+        if req.error or attempts > self.CAPTURE_RETRIES:
             self._capture_attempts.pop(req.id, None)
             return False
         self._capture_attempts[req.id] = attempts
@@ -226,6 +229,11 @@ class Gphoto2Backend(AbstractBackend):
             if not self._hires_queue:
                 self._hires_queue.append(req)
         return True
+
+    def _report_crash(self, exc: Exception):
+        super()._report_crash(exc)
+        if self._active_request:
+            self._active_request.fail(exc)
 
     def _eos_release_supported(self) -> bool:
         """LK: True when the camera offers the Canon EOS remote release with a manual-focus full press."""
@@ -300,9 +308,13 @@ class Gphoto2Backend(AbstractBackend):
         while not self._stop_event.is_set():  # repeat until stopped
             with self._hires_lock:
                 req = self._hires_queue.popleft() if self._hires_queue else None
+            self._active_request = req if isinstance(req, StillRequest) else None
 
             if req:
                 if isinstance(req, StillRequest):
+                    if req.error:
+                        continue  # the job gave up waiting, do not shoot
+
                     # capture hq picture
                     logger.info("taking hq picture")
 
@@ -323,6 +335,7 @@ class Gphoto2Backend(AbstractBackend):
                                 logger.warning(f"capture refused by the camera ({exc}), trying once more")
                             else:
                                 logger.critical(f"error capture! check logs for errors. {exc}")
+                                req.fail(exc)
 
                             # try again in next loop
                             time.sleep(0.6)  # if it fails before next round, wait little because it might fail fast again
@@ -361,6 +374,7 @@ class Gphoto2Backend(AbstractBackend):
                     # check if a file was found. if no, maybe capture failed or
                     if file_to_download is None:
                         logger.critical("no capture or no jpeg captured! shooting in raw-only mode?")
+                        req.fail(RuntimeError("no jpeg captured"))
 
                         # try again in next loop
                         time.sleep(0.6)  # if it fails before next round, wait little because it might fail fast again
@@ -384,14 +398,15 @@ class Gphoto2Backend(AbstractBackend):
 
                     except gp.GPhoto2Error as exc:
                         logger.critical(f"error reading camera file! check logs for errors. {exc}")
+                        filepath.unlink(missing_ok=True)
+                        req.fail(exc)
 
                         # try again in next loop
                         time.sleep(0.6)  # if it fails before next round, wait little because it might fail fast again
                         continue
 
-                    with req.condition:
-                        req.result_file = filepath
-                        req.condition.notify_all()
+                    if not req.complete(filepath):
+                        filepath.unlink(missing_ok=True)
 
                     if not self.is_video_backend and self._config.camera_standby_when_inactive:
                         self._mode_machine.request_standby_if_not_video_requested()

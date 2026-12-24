@@ -2,6 +2,7 @@ import logging
 import shlex
 import subprocess
 from datetime import datetime
+from threading import Lock
 from typing import cast
 
 from sqlalchemy import CursorResult, delete, select
@@ -12,13 +13,14 @@ from ..database.database import engine
 from ..database.models import Mediaitem, ShareLimits
 from ..utils.exceptions import ShareCommandError, ShareParameterError, WrongMediaTypeError
 from ..utils.printer import PrinterStatus, get_printer_status
+from ..utils.run_command import run_command
 from .base import BaseService
 from .config.groups.share import ShareConfigurationSet
 from .sse import sse_service
 from .sse.sse_ import SseEventTranslateableFrontendNotification
 
 logger = logging.getLogger(__name__)
-TIMEOUT_PROCESS_RUN = 6  # command to print needs to complete within 6 seconds.
+TIMEOUT_PROCESS_RUN = 20  # LK: seconds for the print command (python start, sheet, colors, lp); 6 was too tight on a busy booth.
 MAX_SHARE_INPUT_LENGTH = 4096
 LKBOOTH_PRINTS_TOTAL_KEY = "__lkbooth_prints_total__"  # reserved ShareLimits row holding the global print counter
 
@@ -26,6 +28,9 @@ LKBOOTH_PRINTS_TOTAL_KEY = "__lkbooth_prints_total__"  # reserved ShareLimits ro
 class ShareService(BaseService):
     def __init__(self):
         super().__init__()
+
+        # LK: checking the quota, printing and counting is one step, two requests at once could both take the last print
+        self._share_lock = Lock()
 
     def start(self):
         super().start()
@@ -36,7 +41,11 @@ class ShareService(BaseService):
         super().stopped()
 
     def share(self, mediaitem: Mediaitem, config_index: int = 0, parameters: dict[str, str] | None = None):
-        """print mediaitem"""
+        """print mediaitem, one request at a time"""
+        with self._share_lock:
+            self._share(mediaitem, config_index, parameters)
+
+    def _share(self, mediaitem: Mediaitem, config_index: int, parameters: dict[str, str] | None):
 
         if not appconfig.share.sharing_enabled:
             sse_service.dispatch_event(SseEventTranslateableFrontendNotification(color="negative", message_key="share.service_disabled"))
@@ -197,12 +206,7 @@ class ShareService(BaseService):
         )
 
         try:
-            completed_process = subprocess.run(
-                command,
-                capture_output=True,
-                check=True,
-                timeout=TIMEOUT_PROCESS_RUN,
-            )
+            completed_process = run_command(command, timeout=TIMEOUT_PROCESS_RUN)
 
         except subprocess.CalledProcessError as exc:
             logger.error("Share command failed with return code %s", exc.returncode)
@@ -216,6 +220,7 @@ class ShareService(BaseService):
         except Exception as exc:
             # other errors (timeout, OSError, etc.)
             logger.exception("Unexpected error running share command")
+            sse_service.dispatch_event(SseEventTranslateableFrontendNotification(color="negative", message_key="share.process_failed"))
             raise ShareCommandError("Share command failed.") from exc
 
         else:

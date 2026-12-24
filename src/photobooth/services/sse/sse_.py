@@ -13,7 +13,7 @@ from fastapi import Request
 from pydantic import BaseModel
 from sse_starlette.event import ServerSentEvent
 
-from photobooth.services.processor.base import UiJobModel
+from photobooth.services.processor.models import UiJobModel
 
 from ...database.schemas import MediaitemPublic, ShareLimitsPublic, UsageStatsPublic
 from ...models.genericstats import GenericStats

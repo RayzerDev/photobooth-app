@@ -199,18 +199,21 @@ class ProcessingService(BaseService):
             # Error processing the job 😔 Please try again. Check the logs if the error is permanent!
             sse_service.dispatch_event(SseEventTranslateableFrontendNotification(color="negative", message_key="processing.job_failed"))
             sse_service.dispatch_event(SseEventProcessStateinfo(source=None, target=None, jobmodel=None))
+            self._workflow_jobmodel.discard_unprocessed_captures()
 
         finally:
             self._workflow_jobmodel = None
             # send empty response to ui so it knows it's in idle again.
 
     def initial_emit(self):
-        # on init if never a job ran, model could not be avail.
-        # if a job is currently running and during that a client connects, if will receive the self.model
-        if self._workflow_jobmodel:
-            source = next(iter(self._workflow_jobmodel._status_sm.configuration))
-            target = next(iter(self._workflow_jobmodel._status_sm.configuration))
-            sse_service.dispatch_event(SseEventProcessStateinfo(source=source.id, target=target.id, jobmodel=self._workflow_jobmodel.export()))
+        # if a job is currently running and during that a client connects, it will receive the self.model
+        # otherwise it is told to be idle: a kiosk reconnecting after an app restart may have missed the end of a job.
+        jobmodel = self._workflow_jobmodel
+        if jobmodel:
+            state = next(iter(jobmodel._status_sm.configuration))
+            sse_service.dispatch_event(SseEventProcessStateinfo(source=state.id, target=state.id, jobmodel=jobmodel.export()))
+        else:
+            sse_service.dispatch_event(SseEventProcessStateinfo(source=None, target=None, jobmodel=None))
 
     def trigger_action(self, action_type: ActionType, action_index: int = 0):
         ## preflight checks

@@ -26,7 +26,7 @@ def fixture_reset():
     container.share_service.limit_counter_reset_all()
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_latest(mock_run: mock.Mock, modules_client: TestClient):
     # enable printing
 
@@ -39,7 +39,7 @@ def test_print_latest(mock_run: mock.Mock, modules_client: TestClient):
     mock_run.assert_called()
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_specific_id(mock_run: mock.Mock, modules_client: TestClient):
     # get an image to print
     container.processing_service.trigger_action("image", 0)
@@ -52,7 +52,7 @@ def test_print_specific_id(mock_run: mock.Mock, modules_client: TestClient):
     mock_run.assert_called()
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_exception(mock_run: mock.Mock, modules_client: TestClient):
     # ensure 500 is sent if exception during enabled printing service (process command fails for example)
     mock_run.side_effect = subprocess.CalledProcessError(1, ["echo"], stderr=b"private command output")
@@ -68,7 +68,7 @@ def test_print_exception(mock_run: mock.Mock, modules_client: TestClient):
     mock_run.assert_called()
 
 
-@patch("subprocess.run")
+@patch("photobooth.services.share.run_command")
 def test_print_check_blocking(mock_run: mock.Mock, modules_client: TestClient):
     # get config
     appconfig.share.actions[0].processing.share_blocked_time = 2

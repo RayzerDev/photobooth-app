@@ -44,8 +44,25 @@ class StillRequest:
     id: uuid.UUID
     subdevice_index: int
     result_file: Path | None = None
-    # error: Exception | None = None
+    error: Exception | None = None  # set when the capture failed or nobody waits for it anymore
     condition: threading.Condition = field(default_factory=threading.Condition)
+
+    def fail(self, error: Exception):
+        """LK: tells the waiting job at once instead of letting it run into the timeout. Ignored once completed."""
+        with self.condition:
+            if self.result_file or self.error:
+                return
+            self.error = error
+            self.condition.notify_all()
+
+    def complete(self, filepath: Path) -> bool:
+        """LK: hands the file over; False when the job gave up meanwhile, the file is then nobody's."""
+        with self.condition:
+            if self.error:
+                return False
+            self.result_file = filepath
+            self.condition.notify_all()
+            return True
 
 
 @dataclass
@@ -148,6 +165,7 @@ class ModeController:
 
         self.requested_mode: Modes = "standby"
         self.active_mode: Modes | None = None
+        self._needs_init = False
         self._last_live_request: float | None = time.monotonic()
         self._monitor_thread: StoppableThread | None = None
 
@@ -166,6 +184,11 @@ class ModeController:
     # ---------------------------------------------------------
     # Öffentliche API (kann aus jedem Thread aufgerufen werden)
     # ---------------------------------------------------------
+
+    def reinitialize(self):
+        """LK: init and mode settings are applied again on the next process_switchmode, a reopened camera may have lost them."""
+        with self._int_lock:
+            self._needs_init = True
 
     def request_mode(self, mode: Modes):
         with self._int_lock:
@@ -235,7 +258,7 @@ class ModeController:
                     self.requested_mode = immediate_forced_mode
 
                 req = self.requested_mode
-                act = self.active_mode
+                act = None if self._needs_init else self.active_mode
 
                 # Kein Modewechsel nötig
                 if req == act:
@@ -260,6 +283,7 @@ class ModeController:
 
                 # Mode ist jetzt aktiv
                 self.active_mode = req
+                self._needs_init = False
 
                 logger.info("changing mode completed")
 
@@ -370,10 +394,13 @@ class AbstractBackend(ResilientService, ABC):
             self._hires_queue.append(req)
 
         with req.condition:
-            ok = req.condition.wait(timeout=self._still_wait_timeout())
+            req.condition.wait_for(lambda: req.result_file or req.error, timeout=self._still_wait_timeout())
 
-            if not ok:
-                raise TimeoutError("timeout waiting for hires frame")
+            if req.error:
+                raise RuntimeError(f"capture failed: {req.error!r}") from req.error
+            if not req.result_file:
+                req.error = TimeoutError("timeout waiting for hires frame")  # the backend must not shoot it later
+                raise req.error
 
             filepath = req.result_file
             assert filepath
