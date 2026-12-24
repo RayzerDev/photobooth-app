@@ -13,6 +13,8 @@ Fork of photobooth-app installed on LK Booth booths (pinned by commit in lk_boot
 - Share: one request at a time, 20 s limit, and a timeout stops the whole print process group (`utils/run_command.py`).
 - Deleting an item whose original file is gone deletes the rest instead of stopping halfway. Media files are counted once a
   minute, not every 2 s.
+- `PATCH /api/filter/{id}` also takes a collage (upstream: single images only): it is assembled again from its poses with the
+  filter, the frame keeps its colors and the poses stay as taken. lk_booth's agent sends the rewritten file to the online gallery.
 - A connecting SSE client is told when the booth is idle (backport of upstream 287c8c68).
 
 ## Before pinning a new commit

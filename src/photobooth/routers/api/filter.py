@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Response, status
 from ...container import container
 from ...services.config.groups.actions import SingleImageProcessing
 from ...services.config.models.models import PluginFilters
+from ...services.mediaprocessing.collage_filter import apply_filter_to_collage
 from ...services.mediaprocessing.processes import process_image_inner, process_phase1images
 from ...services.mediaprocessing.steps.image import get_plugin_userselectable_filters
 from ...utils.exceptions import PipelineError
@@ -66,6 +67,12 @@ def api_get_preview_image_filtered(mediaitem_id: UUID, filter: str):
 def api_applyfilter(mediaitem_id: UUID, filter: str):
     try:
         mediaitem = container.mediacollection_service.get_item(item_id=mediaitem_id)
+
+        if mediaitem.media_type == "collage":
+            # LK: a collage has no original of its own, it is assembled again from its poses
+            apply_filter_to_collage(mediaitem, container.mediacollection_service.get_items_relto_job(mediaitem.job_identifier), filter)
+            container.mediacollection_service.update_item(mediaitem)
+            return
 
         # along with mediaitem the config was stored. cast it back to original pydantic type.
         # update filter before validating so if there is a filter applied that is not avail any more,
