@@ -11,6 +11,8 @@ Fork of photobooth-app installed on LK Booth booths (pinned by commit in lk_boot
 - Failed captures: reported to the job at once (`StillRequest.fail`), and the pose is counted down again once instead of
   losing the session (`wait_for_still_file_or_retry`). A reopened gphoto2 camera gets its settings again (`reinitialize`).
 - Share: one request at a time, 20 s limit, and a timeout stops the whole print process group (`utils/run_command.py`).
+- Deleting an item whose original file is gone deletes the rest instead of stopping halfway. Media files are counted once a
+  minute, not every 2 s.
 - A connecting SSE client is told when the booth is idle (backport of upstream 287c8c68).
 
 ## Before pinning a new commit

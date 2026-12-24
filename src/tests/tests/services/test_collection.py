@@ -8,6 +8,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from photobooth.database.models import Mediaitem
 from photobooth.services.collection import MediacollectionService
+from photobooth.services.sse.sse_ import SseEventDbRemove
 from tests.tests.util import dummy_mediaitem
 
 logger = logging.getLogger(name=None)
@@ -135,3 +136,18 @@ def test_delete_pose_keeps_collage(cs: MediacollectionService):
     cs.delete_item(pose)
 
     assert [i.id for i in cs.db.list_job_items(job)] == [collage.id]
+
+
+def test_delete_item_with_missing_original(cs: MediacollectionService, tmp_path: Path):
+    item = dummy_mediaitem()
+    item.captured_original = tmp_path / "original.jpg"
+    item.captured_original.touch()
+    cs.add_item(item)
+    item.captured_original.unlink()
+
+    with patch("photobooth.services.collection.sse_service.dispatch_event") as dispatch:
+        cs.delete_item(item)
+
+    assert not item.processed.exists()
+    # the screens are told to remove the photo (log lines are dispatched too)
+    assert [type(call.args[0]) for call in dispatch.call_args_list].count(SseEventDbRemove) == 1

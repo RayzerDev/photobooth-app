@@ -22,7 +22,10 @@ class Files:
         logger.info(f"request delete files of {mediaitem}")
 
         if mediaitem.captured_original:
-            if delete_to_recycle_dir:
+            if not mediaitem.captured_original.is_file():
+                # LK: a missing original must not stop the deletion halfway (photo gone from the db but still on screen)
+                logger.warning(f"original of {mediaitem} is already gone, deleting the rest")
+            elif delete_to_recycle_dir:
                 logger.info(f"moving {mediaitem} to recycle directory")
                 mediaitem.captured_original.rename(Path(RECYCLE_PATH, mediaitem.captured_original.name))
             else:

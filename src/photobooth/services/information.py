@@ -2,6 +2,7 @@ import logging
 import platform
 import subprocess
 import sys
+import time
 from datetime import datetime
 from importlib.metadata import version
 from pathlib import Path
@@ -28,6 +29,7 @@ from .sse.sse_ import SseEventIntervalInformationRecord, SseEventOnetimeInformat
 
 logger = logging.getLogger(__name__)
 STATS_INTERVAL_TIMER = 2  # every x seconds
+FILES_COUNT_INTERVAL = 60  # LK: counting walks every media folder, not needed every STATS_INTERVAL_TIMER
 
 
 class InformationService(BaseService):
@@ -41,6 +43,8 @@ class InformationService(BaseService):
         self._cpu_percent_thread = StoppableThread(name="_on_cpu_percent_worker", target=self._on_cpu_percent_fun, daemon=True)
         self._cpu_percent: float = 0.0
         self._skip_gathering: set = set()
+        self._files_count: dict[str, int] = {}
+        self._files_counted_at: float = 0.0
 
     def start(self):
         super().start()
@@ -188,13 +192,25 @@ class InformationService(BaseService):
             statement = select(func.count(Cacheditem.id))
             out["db_cacheditems"] = session.scalars(statement).one()
 
-            out["files_media"] = len(list(Path(f"{MEDIA_PATH}").glob("**/*.*")))  ## recursive match of all files with suffix
-            out["files_cache"] = len(list(Path(f"{CACHE_PATH}").glob("**/*.*")))
-            out["files_tmp"] = len(list(Path(f"{TMP_PATH}").glob("**/*.*")))
+        return out | self._gather_files_count()
 
-            out["files_recycle"] = len(list(Path(f"{RECYCLE_PATH}").glob("**/*.*")))
+    def _gather_files_count(self) -> dict[str, int]:
+        """
+        Parameters
+        None.
 
-        return out
+        What it does
+        LK: counts the files of the media folders at most once per FILES_COUNT_INTERVAL.
+
+        Output
+        Number of files per folder, up to FILES_COUNT_INTERVAL seconds old.
+        """
+        if not self._files_count or time.monotonic() - self._files_counted_at >= FILES_COUNT_INTERVAL:
+            folders = {"files_media": MEDIA_PATH, "files_cache": CACHE_PATH, "files_tmp": TMP_PATH, "files_recycle": RECYCLE_PATH}
+            ## recursive match of all files with suffix
+            self._files_count = {key: sum(1 for _ in Path(folder).glob("**/*.*")) for key, folder in folders.items()}
+            self._files_counted_at = time.monotonic()
+        return self._files_count
 
     def _on_cpu_percent_fun(self):
         while not self._cpu_percent_thread.stopped():
